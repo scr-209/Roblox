@@ -3,12 +3,13 @@ if not game:IsLoaded() then
 end
 
 --==================================================
--- Support S : UI + Auto Fish bot + Walk to target
--- v2.2 : v2.1 + แก้รัวคลิก(ไทย) / ไม่คัดลอก log / ไม่หยุดเอง / คลิกมุมขวาบน / หยุดคลิกตอนเปิดเมนู
+-- Support S : UI + Auto Fish bot (remote mode) + Walk to target
+-- v3.0 : ตกปลาผ่าน remote ตรง ๆ ไม่คลิกหน้าจอ / ไม่ใช้ VirtualInputManager
+-- แก้: ล็อกทิศเหวี่ยงตอนกดเปิดบอท (กันตัวละครหันกลับหลังหลังได้ปลา)
 --==================================================
 
 local SCRIPT_NAME = "Support S"
-local SCRIPT_VERSION = "v2.2"
+local SCRIPT_VERSION = "v3.0"
 local ROOT_FOLDER = "Support S"
 
 --==================================================
@@ -197,302 +198,220 @@ local function setStatus(t, popup)
 end
 
 --==================================================
--- FISHBOT: defaults
+-- FISHBOT (remote mode: ไม่คลิกหน้าจอเลย)
 --==================================================
 
-local CAST_HOLD = 0.55
+local RS = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
+
+local CAST_HOLD = 0.7        -- พลังเหวี่ยง 0-1
 local CAST_DELAY = 1.2
-local POST_CATCH_CLICKS = 6
+local CATCH_WAIT = 3.0       -- รอหลังได้ปลา ให้อนิเมชันจบ
 local TWITCH_PERIOD = 1.0
 local STRIKE_DELAY = 0.40
-local USE_RING = false
-local RING_TOL = 20
 local TWITCH_ON = true
 local FAST_TAP = false
-local TAP_NORMAL, TAP_FAST = 0.09, 0.06
 local AUTO_STEER = true
 local INVERT_STEER = false
 local RESPECT_REELNO = true
 local LINE_GUARD = true
 local MAX_NOREEL = 1.5
-local REPRESS_EVERY = 1.0
+local LURE_NAME = "popper"   -- เหยื่อที่ใช้ (เปลี่ยนได้ในเมนู)
+local DROP_NEW = false       -- ถังเต็มแล้วทิ้งปลาใหม่อัตโนมัติ
+local AUTO_CLEAN = false     -- ทิ้งปลาที่ราคาต่ำกว่า MIN_PRICE ออกจากถังอัตโนมัติ
+local MIN_PRICE = 200        -- ราคาขั้นต่ำ (ราคาฐานที่เกมแสดงในถัง ก่อนคูณโบนัส)
 
--- Q recall
 local RECALL_ENABLED = true
 local RECALL_AFTER_E = 10
 local RECALL_WAIT = 1.0
 local RECALL_SAFETY = 5.0
 
-local pg = lp:WaitForChild("PlayerGui")
-local ui = pg:FindFirstChild("FishingUI") or pg:WaitForChild("FishingUI", 15)
+local Remotes = RS:WaitForChild("FishingRemotes", 15)
+local R_Cast = Remotes and Remotes:FindFirstChild("Cast")
+local R_Input = Remotes and Remotes:FindFirstChild("Input")
+local R_State = Remotes and Remotes:FindFirstChild("State")
+local R_Tick = Remotes and Remotes:FindFirstChild("Tick")
 
-local function getUi()
-    if not ui or not ui.Parent then
-        ui = pg:FindFirstChild("FishingUI")
-    end
-    return ui
-end
-
---==================================================
--- FISHBOT: read game UI
---==================================================
+local FC
+pcall(function() FC = require(RS:WaitForChild("Shared"):WaitForChild("FishingConfig")) end)
 
 local function phase() return tostring(lp:GetAttribute("FishPhase")) end
-
 local ACTIVE_PHASES = { idle = true, strike = true, fight = true, landing = true }
 local function isWaitPhase(ph)
     if ACTIVE_PHASES[ph] then return false end
     return ph == "lure" or ph == "wait"
 end
 
-local function find(path)
-    local cur = getUi()
-    local root = cur
-    for part in path:gmatch("[^%.]+") do
-        cur = cur and cur:FindFirstChild(part)
-    end
-    if cur == root then return nil end
-    return cur
+-- ===== จัดการถังปลา (ทิ้งปลาราคาต่ำ) =====
+local handled = {}
+local function fireIn(...)
+    if R_Input then pcall(R_Input.FireServer, R_Input, ...) end
 end
 
-local function shown(o)
-    if not o then return false end
-    local gui = getUi()
-    local cur = o
-    while cur and cur ~= gui do
-        if cur:IsA("GuiObject") and not cur.Visible then return false end
-        cur = cur.Parent
-    end
-    return true
-end
-
-local function pillText()
-    local t = find("Reel.Pill.TextLabel")
-    if t then return tostring(t.Text) end
-    return ""
-end
-
-local function cueShown(name)
-    return shown(find("Bottom.Cue." .. name))
-end
-
-local function cueState()
-    local cue = find("Bottom.Cue")
-    if not cue then return "-" end
-    local on = {}
-    for _, c in ipairs(cue:GetChildren()) do
-        if c:IsA("GuiObject") and c.Visible then on[#on + 1] = c.Name end
-    end
-    table.sort(on)
-    return table.concat(on, ",")
-end
-
-local function tugShown()
-    return shown(find("Bottom.Tug"))
-end
-
--- ===== เช็ก "คลิกรัว ๆ" ทั้งอังกฤษ/ไทย =====
--- ไม่ใส่คำว่า "รัว" เดี่ยว ๆ เพราะปุ่ม "รัว!" มุมขวาล่างแสดงอยู่ตลอด
-local TAP_WORDS = { "Tap", "คลิกรัว", "ดึงสู้" }
-local tapCache, tapCacheAt = false, 0
-local tapSource = "-"
-
-local function hasTapWord(s)
-    s = tostring(s or "")
-    for _, w in ipairs(TAP_WORDS) do
-        if s:find(w, 1, true) then return true end
+local function protectedFish(f)
+    if f.fav == true then return true end -- ปลาที่กดดาวไว้ไม่แตะ
+    local id = tostring(f.classId)
+    if FC then
+        if FC.isSecret and FC.isSecret(id) then return true end
+        if FC.boss and FC.boss(id) ~= nil then return true end
     end
     return false
 end
 
-local function tapPrompt()
-    if os.clock() - tapCacheAt < 0.08 then return tapCache end
-    tapCacheAt = os.clock()
-    tapCache = false
-    tapSource = "-"
-
-    local pt = pillText()
-    if hasTapWord(pt) then
-        tapCache = true
-        tapSource = "pill"
-        return true
-    end
-
-    local gui = getUi()
-    if gui then
-        for _, d in ipairs(gui:GetDescendants()) do
-            if d:IsA("TextLabel") and d.Text ~= "" and hasTapWord(d.Text) and shown(d) then
-                tapCache = true
-                tapSource = d.Name
-                return true
-            end
-        end
-    end
-    return false
+local function recent(uid)
+    local t = handled[uid]
+    return t and os.clock() - t < 3
 end
 
-local function lineDanger()
-    local reel = getUi() and getUi():FindFirstChild("Reel")
-    if not reel then return false end
-    for i = 1, 17 do
-        local s = reel:FindFirstChild("Seg" .. i)
-        if s and s:IsA("Frame") and s.BackgroundTransparency < 0.1 then
-            local c = s.BackgroundColor3
-            local white = c.R > 0.98 and c.G > 0.98 and c.B > 0.98
-            if (not white) and c.R > 0.95 and c.G < 0.82 then
-                return true
+local function handleBucket(data)
+    if typeof(data) ~= "table" or not R_Input then return end
+    if not AUTO_CLEAN and not (DROP_NEW and data.pending) then return end
+
+    task.spawn(function()
+        local pending = data.pending
+        local fishList = typeof(data.fish) == "table" and data.fish or {}
+
+        -- 1) ถังเต็มและมีปลาใหม่รอเลือก
+        if typeof(pending) == "table" and typeof(pending.uid) == "number" then
+            if recent(pending.uid) then return end
+            handled[pending.uid] = os.clock()
+            local pp = tonumber(pending.price) or 0
+
+            if AUTO_CLEAN then
+                if not protectedFish(pending) and pp < MIN_PRICE then
+                    task.wait(0.8)
+                    fireIn("dropNew") -- ปลาใหม่ราคาต่ำ ทิ้งเลย
+                    return
+                end
+                -- ปลาใหม่ราคาดี: สลับกับปลาในถังที่ถูกที่สุด (ถ้าถูกกว่า)
+                local worst, worstPrice
+                for _, f in pairs(fishList) do
+                    local p = tonumber(f.price) or 0
+                    if typeof(f.uid) == "number" and not protectedFish(f) and p < pp
+                        and (not worstPrice or p < worstPrice) then
+                        worst, worstPrice = f, p
+                    end
+                end
+                if worst then
+                    task.wait(0.8)
+                    fireIn("keepNew", worst.uid)
+                    return
+                end
+            end
+
+            if DROP_NEW then
+                task.wait(1)
+                fireIn("dropNew")
+            end
+            return
+        end
+
+        -- 2) ล้างปลาราคาต่ำที่อยู่ในถังอยู่แล้ว
+        if AUTO_CLEAN then
+            for _, f in pairs(fishList) do
+                local p = tonumber(f.price) or 0
+                if typeof(f.uid) == "number" and not protectedFish(f) and p < MIN_PRICE and not recent(f.uid) then
+                    handled[f.uid] = os.clock()
+                    fireIn("release", f.uid)
+                    task.wait(0.6)
+                end
             end
         end
-    end
-    return false
+    end)
 end
 
-local function ringDiff()
-    local reel = getUi() and getUi():FindFirstChild("Reel")
-    if not reel then return nil end
-    local sizes = {}
-    for _, c in ipairs(reel:GetChildren()) do
-        if c:IsA("Frame") and c.Visible then
-            local w = c.Size.X.Offset
-            if c.Size.X.Scale == 0 and w >= 100 and math.abs(w - c.Size.Y.Offset) <= 2 then
-                sizes[#sizes + 1] = w
-            end
-        end
-    end
-    if #sizes < 2 then return nil end
-    table.sort(sizes)
-    return sizes[#sizes] - sizes[1]
+-- ===== state จากเซิร์ฟเวอร์ =====
+local T = { at = 0 }
+local tugOn = false
+local conns = {}
+if R_Tick then
+    conns[#conns + 1] = R_Tick.OnClientEvent:Connect(function(p)
+        if typeof(p) == "table" then T = p; T.at = os.clock() end
+    end)
 end
-
-local function ringDump()
-    local reel = getUi() and getUi():FindFirstChild("Reel")
-    if not reel then return "-" end
-    local out = {}
-    for _, c in ipairs(reel:GetChildren()) do
-        if c:IsA("Frame") and c.Visible and c.Size.X.Scale == 0 and c.Size.X.Offset >= 100 then
-            out[#out + 1] = c.Size.X.Offset .. "x" .. c.Size.Y.Offset
+if R_State then
+    conns[#conns + 1] = R_State.OnClientEvent:Connect(function(name, data)
+        if name == "tug" then
+            tugOn = true
+        elseif name == "tugend" then
+            tugOn = false
+        elseif name == "bucket" then
+            handleBucket(data)
         end
-    end
-    return table.concat(out, ",")
+    end)
 end
 
 local strikeAt = 0
-local phaseConn = lp:GetAttributeChangedSignal("FishPhase"):Connect(function()
+conns[#conns + 1] = lp:GetAttributeChangedSignal("FishPhase"):Connect(function()
     if phase() == "strike" then strikeAt = os.clock() end
+    if phase() ~= "fight" then tugOn = false end
 end)
+local phaseConn = { Disconnect = function() for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end end }
 
---==================================================
--- FISHBOT: fake input
---==================================================
-
-local VIM
-pcall(function() VIM = game:GetService("VirtualInputManager") end)
-
-local mouseIsDown = false
-local keyDown = {}
-local KEYS = {
-    A = { Enum.KeyCode.A, 0x41 },
-    D = { Enum.KeyCode.D, 0x44 },
-    E = { Enum.KeyCode.E, 0x45 },
-    Q = { Enum.KeyCode.Q, 0x51 },
-}
-
--- ตำแหน่งคลิก (% ของหน้าจอ) : 97,3 = มุมบนขวาสุด
-local CLICK_X, CLICK_Y = 97, 3
-local function vpCenter()
-    local cam = workspace.CurrentCamera
-    local s = cam and cam.ViewportSize or Vector2.new(800, 600)
-    return s.X * CLICK_X / 100, s.Y * CLICK_Y / 100
+-- ===== ส่งคำสั่ง =====
+local lastReel, lastSteer = -1, -99
+local function sendInput(...)
+    if R_Input then pcall(R_Input.FireServer, R_Input, ...) end
 end
-
-local function mouseDown()
-    if mouseIsDown then return end
-    mouseIsDown = true
-    local x, y = vpCenter()
-    if VIM then
-        pcall(function() VIM:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
-    elseif typeof(mouse1press) == "function" then
-        pcall(mouse1press)
-    end
+local function setReelV(v)
+    if v == lastReel then return end
+    lastReel = v
+    sendInput("reel", v)
 end
-
-local function mouseUp()
-    if not mouseIsDown then return end
-    mouseIsDown = false
-    local x, y = vpCenter()
-    if VIM then
-        pcall(function() VIM:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
-    elseif typeof(mouse1release) == "function" then
-        pcall(mouse1release)
-    end
+local function setSteer(v)
+    if v == lastSteer then return end
+    lastSteer = v
+    sendInput("steer", v)
 end
-
-local function tapOnce(dur)
-    mouseDown()
-    task.wait(dur or 0.04)
-    mouseUp()
-end
-
-local function setKey(name, down)
-    if (keyDown[name] or false) == down then return end
-    keyDown[name] = down
-    local k = KEYS[name]
-    if not k then return end
-    if VIM then
-        pcall(function() VIM:SendKeyEvent(down, k[1], false, game) end)
-    elseif down and typeof(keypress) == "function" then
-        pcall(keypress, k[2])
-    elseif (not down) and typeof(keyrelease) == "function" then
-        pcall(keyrelease, k[2])
-    end
-end
-
-local function tapKey(name, dur)
-    setKey(name, true)
-    task.wait(dur or 0.06)
-    setKey(name, false)
-end
-
 local function releaseAll()
-    mouseUp()
-    setKey("A", false)
-    setKey("D", false)
-    setKey("E", false)
-    setKey("Q", false)
+    setReelV(0)
+    setSteer(0)
+end
+local function tapKey(name)
+    if name == "Q" then sendInput("cancel") end
 end
 
-local function tiltMode()
-    if not AUTO_STEER then return "off" end
-    if INVERT_STEER then return "follow" end
-    return "oppose"
+local function ensureRod()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or not FC or not FC.RodTool then return end
+    local attr = FC.RodTool.Attribute
+    for _, p in ipairs({ char, lp:FindFirstChildOfClass("Backpack") }) do
+        if p then
+            for _, t in ipairs(p:GetChildren()) do
+                if t:IsA("Tool") and t:GetAttribute(attr) == true then
+                    if t.Parent ~= char then pcall(function() hum:EquipTool(t) end) end
+                    return
+                end
+            end
+        end
+    end
 end
 
-local lastTilt = nil
-local function applyTilt()
-    local mode = tiltMode()
-    if mode == "off" then
-        setKey("A", false)
-        setKey("D", false)
-        return
+local ANGLES = { 0, 25, -25, 50, -50, 90, -90, 140 }
+local lockedDir = nil -- ทิศเหวี่ยงที่ล็อกไว้ตอนกดเปิดบอท (ไม่ตามกล้องอีก)
+local function remoteCast(angleIdx)
+    if not R_Cast then return false end
+    local f = lockedDir
+    if not f then
+        local cam = workspace.CurrentCamera
+        local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+        f = Vector3.new(look.X, 0, look.Z)
+        if f.Magnitude < 0.01 then f = Vector3.new(0, 0, -1) end
+        f = f.Unit
+        lockedDir = f
     end
-    local r, l = cueShown("LeanR"), cueShown("LeanL")
-    local want = nil
-    if r and not l then want = "D" elseif l and not r then want = "A" end
-    if want and mode == "oppose" then
-        if want == "D" then want = "A" else want = "D" end
+    local a = math.rad(ANGLES[(angleIdx - 1) % #ANGLES + 1])
+    local dir = Vector3.new(f.X * math.cos(a) - f.Z * math.sin(a), 0, f.X * math.sin(a) + f.Z * math.cos(a)).Unit
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function() root.CFrame = CFrame.lookAt(root.Position, root.Position + dir) end)
     end
-    if want ~= lastTilt then
-        lastTilt = want
-        log("TILT", want or "none")
-    end
-    setKey("A", want == "A")
-    setKey("D", want == "D")
+    local power = math.clamp(CAST_HOLD, 0, 1)
+    return pcall(R_Cast.FireServer, R_Cast, power, dir, LURE_NAME, nil, false)
 end
 
---==================================================
--- FISHBOT: main loop
---==================================================
-
+-- ===== ลูปหลัก =====
 local running = false
 local token = 0
 local catches = 0
@@ -504,28 +423,27 @@ local function loop(my)
     local lastPhase = phase()
     local phaseSince = os.clock()
     local waitSince = os.clock()
-    local lastTap, lastHaul, lastSample, lastTwitch = 0, 0, 0, 0
-    local noReelSince = nil
-    local lastPress = 0
-    local lastPill, lastCues = "", ""
-    local castFails = 0
+    local lastTwitch, lastHaul, lastPull, lastStrike = 0, 0, 0, 0
+    local castFails, angleIdx = 0, 1
     local afterCatch = false
-    local branch = "-"
+    local noReel, noReelSince, forceHoldUntil = false, 0, 0
+    local maxCps = (FC and FC.Tug and FC.Tug.MaxClicksPerSecond) or 12
+    local holdPower = (FC and FC.Controls and FC.Controls.HoldReelPower) or 1
+    holdPower = math.clamp(holdPower, 0.1, 1)
     ePresses = 0
 
     while running and my == token do
-        -- เมนู Roblox เปิดอยู่: หยุดคลิกชั่วคราว กันบอทไปกดปุ่มในเมนู
-        if game:GetService("GuiService").MenuIsOpen then
-            releaseAll()
+        if GuiService.MenuIsOpen then
             task.wait(0.3)
             continue
         end
 
         local ph = phase()
+        local now = os.clock()
 
         if ph ~= lastPhase then
             log("PHASE", ph)
-            if isWaitPhase(ph) then waitSince = os.clock() end
+            if isWaitPhase(ph) then waitSince = now end
             if ph == "idle" and (lastPhase == "landing" or lastPhase == "fight") then
                 afterCatch = true
                 catches = catches + 1
@@ -533,178 +451,145 @@ local function loop(my)
                 setStatus("✅ ตกได้ตัวที่ " .. catches, true)
             end
             lastPhase = ph
-            phaseSince = os.clock()
-        end
-
-        if ph ~= "idle" then
-            local pill = pillText()
-            if pill ~= lastPill then lastPill = pill; log("PILL", pill) end
-            local cues = cueState()
-            if cues ~= lastCues then lastCues = cues; log("CUES", cues) end
+            phaseSince = now
         end
 
         if ph == "idle" then
             releaseAll()
             if afterCatch then
                 afterCatch = false
-                for _ = 1, POST_CATCH_CLICKS do
-                    task.wait(0.18)
-                    if not running or my ~= token or phase() ~= "idle" then break end
-                    tapOnce(0.05)
-                end
+                task.wait(CATCH_WAIT)
                 phaseSince = os.clock()
-            elseif os.clock() - phaseSince >= CAST_DELAY then
+            elseif now - phaseSince >= CAST_DELAY then
                 setStatus("🎣 กำลังเหวี่ยงเบ็ด")
-                log("CAST", string.format("hold=%.2f", CAST_HOLD))
+                ensureRod()
                 ePresses = 0
-                mouseDown()
-                task.wait(CAST_HOLD)
-                mouseUp()
-                task.wait(0.45)
+                remoteCast(angleIdx)
+                log("CAST", "angleIdx", angleIdx)
+
+                local tc = os.clock()
+                while running and my == token and phase() == "idle" and os.clock() - tc < 4 do
+                    task.wait(0.1)
+                end
+
                 if phase() == "idle" then
                     castFails = castFails + 1
-                    log("CASTFAIL", castFails)
-                    setStatus("⚠ เหวี่ยงไม่ติด (" .. castFails .. ") — ยืนใกล้น้ำและมีเหยื่อไหม?", true)
-                    -- ไม่หยุดบอทเอง: รอแล้วลองเหวี่ยงใหม่เรื่อย ๆ
-                    task.wait(castFails >= 4 and 4 or 2)
+                    angleIdx = angleIdx + 1 -- ลองหันทิศอื่นรอบหน้า
+                    setStatus("⚠ เหวี่ยงไม่ติด (" .. castFails .. ") ลองทิศอื่น — ยืนใกล้น้ำและมีเหยื่อไหม?", true)
+                    task.wait(castFails >= 4 and 3 or 1)
                     phaseSince = os.clock()
                 else
                     castFails = 0
-                    if isWaitPhase(phase()) then
-                        waitSince = os.clock()
-                        lastTwitch = os.clock()
-                    end
+                    waitSince = os.clock()
+                    lastTwitch = os.clock()
                 end
             end
 
         elseif ph == "strike" then
-            releaseAll()
             setStatus("⚡ ตวัดเบ็ด")
-            local base = phaseSince
-            if strikeAt > 0 and os.clock() - strikeAt < 3 then base = strikeAt end
-            local lastStrike = 0
-            while running and my == token and phase() == "strike" do
-                local el = os.clock() - base
-                local go = false
-                if USE_RING then
-                    local diff = ringDiff()
-                    go = (diff ~= nil and diff <= RING_TOL and el >= 0.25) or el >= 0.7
-                else
-                    go = el >= STRIKE_DELAY
-                end
-                if go and os.clock() - lastStrike >= 0.3 then
-                    lastStrike = os.clock()
-                    log("STRIKE", string.format("el=%.2f", el), "ring=" .. ringDump())
-                    tapOnce(0.05)
-                end
-                task.wait()
+            local base = (strikeAt > 0 and now - strikeAt < 3) and strikeAt or phaseSince
+            local delay = STRIKE_DELAY
+            local w = FC and FC.Lures and FC.Lures[LURE_NAME] and FC.Lures[LURE_NAME].HookWindow
+            if w then delay = math.clamp(delay, w[1] + 0.03, math.max(w[1] + 0.03, w[2] - 0.08)) end
+            if now - base >= delay and now - lastStrike >= 0.35 then
+                lastStrike = now
+                sendInput("hookset")
+                log("HOOKSET", string.format("el=%.2f", now - base))
             end
 
         elseif ph == "fight" then
             setStatus("🐟 กำลังสู้ปลา")
-            local pill = pillText()
-            if tapPrompt() then
-                branch = "tap"
-                mouseUp()
-                local period = FAST_TAP and TAP_FAST or TAP_NORMAL
-                if os.clock() - lastTap >= period then
-                    lastTap = os.clock()
-                    tapOnce(0.03)
+            if tugOn then
+                setReelV(0)
+                setSteer(0)
+                local period = (1 / maxCps) * (FAST_TAP and 1.02 or 1.2)
+                if now - lastPull >= period then
+                    lastPull = now
+                    sendInput("pull", false)
                 end
             else
-                local noReel = false
-                if RESPECT_REELNO and cueShown("ReelNo") then noReel = true end
-                if LINE_GUARD and lineDanger() then noReel = true end
-                if noReel then
-                    if not noReelSince then noReelSince = os.clock() end
-                    if os.clock() - noReelSince > MAX_NOREEL then noReel = false end
-                else
-                    noReelSince = nil
-                end
-                if noReel then
-                    branch = "noreel"
-                    mouseUp()
-                else
-                    branch = "hold"
-                    if mouseIsDown and os.clock() - lastPress > REPRESS_EVERY then
-                        mouseUp()
+                local fresh = (now - (T.at or 0)) < 1
+                local te = fresh and tonumber(T.te) or 0
+                local snag = fresh and T.sn == true
+                local ld = fresh and tonumber(T.ld) or 0
+                local sd = fresh and tonumber(T.sd) or 0
+
+                -- กันสายขาด: ปล่อยม้วนเมื่อตึงเกิน
+                if RESPECT_REELNO or LINE_GUARD then
+                    if noReel then
+                        if te < 0.65 then
+                            noReel = false
+                        elseif now - noReelSince > MAX_NOREEL then
+                            noReel = false
+                            forceHoldUntil = now + 0.6
+                        end
+                    elseif te >= 0.88 and now > forceHoldUntil then
+                        noReel = true
+                        noReelSince = now
                     end
-                    if not mouseIsDown then lastPress = os.clock() end
-                    mouseDown()
+                else
+                    noReel = false
                 end
-            end
-            applyTilt()
-            if os.clock() - lastSample >= 0.25 then
-                lastSample = os.clock()
-                local fish = find("Bottom.Run.Fish")
-                local pr = find("Bottom.Run.PullReel")
-                log("FIGHT",
-                    "pill=" .. pill,
-                    "branch=" .. branch,
-                    "tapSrc=" .. tapSource,
-                    "tug=" .. tostring(tugShown()),
-                    "danger=" .. tostring(lineDanger()),
-                    "fishX=" .. (fish and fish.Position.X.Offset or "?"),
-                    "marker=" .. (pr and pr.Position.X.Offset or "?"),
-                    "hold=" .. tostring(mouseIsDown))
+
+                if snag then
+                    -- ติดสิ่งกีดขวาง: เอียงไปทาง sd และหยุดม้วน
+                    setReelV(0)
+                    setSteer(sd > 0 and 1 or (sd < 0 and -1 or 0))
+                else
+                    setReelV(noReel and 0 or holdPower)
+                    local s = 0
+                    if AUTO_STEER then
+                        s = ld > 0 and -1 or (ld < 0 and 1 or 0) -- เอียงสวนทางปลา
+                        if INVERT_STEER then s = -s end
+                    end
+                    setSteer(s)
+                end
             end
 
         elseif ph == "landing" then
-            setKey("A", false)
-            setKey("D", false)
-            mouseUp()
+            setReelV(0)
+            setSteer(0)
             setStatus("🪝 ลากปลาขึ้นฝั่ง")
-            if os.clock() - lastHaul >= 0.3 then
-                lastHaul = os.clock()
-                tapOnce(0.05)
+            if now - lastHaul >= 0.3 then
+                lastHaul = now
+                sendInput("land")
             end
 
         elseif isWaitPhase(ph) then
-            releaseAll()
+            setReelV(0)
+            setSteer(0)
             if not TWITCH_ON then
                 setStatus("🎣 รอปลากินเหยื่อ")
             else
-                setStatus(string.format("🎣 กระตุกเหยื่อ (E) %d/%d  |  กด Q แล้ว %d ครั้ง",
-                    ePresses, RECALL_AFTER_E, recalls))
-
+                setStatus(string.format("🎣 กระตุกเหยื่อ (E) %d/%d  |  กด Q แล้ว %d ครั้ง", ePresses, RECALL_AFTER_E, recalls))
                 local needRecall = false
                 if RECALL_ENABLED then
                     if ePresses >= RECALL_AFTER_E then
                         needRecall = true
-                    else
-                        local waited = os.clock() - waitSince
-                        if waited >= (RECALL_AFTER_E * TWITCH_PERIOD) + RECALL_SAFETY then
-                            needRecall = true
-                            log("RECALL", string.format("safety timer %.1fs", waited))
-                        end
+                    elseif now - waitSince >= (RECALL_AFTER_E * TWITCH_PERIOD) + RECALL_SAFETY then
+                        needRecall = true
                     end
                 end
 
                 if needRecall then
                     ePresses = 0
                     recalls = recalls + 1
-                    log("RECALL", "press Q #" .. recalls .. " (E x" .. RECALL_AFTER_E .. " no bite)")
                     setStatus("↩ ดึงเบ็ดกลับด้วย Q แล้วเหวี่ยงใหม่", true)
                     task.wait(0.12)
-                    tapKey("Q", 0.08)
-
+                    sendInput("cancel")
                     local tw = os.clock()
-                    while running and my == token and isWaitPhase(phase())
-                        and os.clock() - tw < RECALL_WAIT do
+                    while running and my == token and isWaitPhase(phase()) and os.clock() - tw < RECALL_WAIT do
                         task.wait(0.05)
                     end
-
                     lastTwitch = os.clock()
                     waitSince = os.clock()
                     phaseSince = os.clock()
-                elseif os.clock() - lastTwitch >= TWITCH_PERIOD then
-                    lastTwitch = os.clock()
-                    tapKey("E", 0.06)
+                elseif now - lastTwitch >= TWITCH_PERIOD then
+                    lastTwitch = now
+                    sendInput("jerk")
                     ePresses = ePresses + 1
-                    log("TWITCH", string.format("E %d/%d", ePresses, RECALL_AFTER_E))
                 end
             end
-
         else
             releaseAll()
         end
@@ -721,16 +606,16 @@ end
 
 local function startBot()
     if running then return end
-    if not getUi() then
-        notify("ไม่พบ FishingUI ของเกม (ต้องอยู่ในแมพตกปลา)", "Error", 4)
+    if not (R_Cast and R_Input) then
+        notify("ไม่พบ FishingRemotes ของเกม (ต้องอยู่ในแมพตกปลา)", "Error", 4)
         if autoToggle then autoToggle.set(false, true) end
         return
     end
     running = true
     token = token + 1
-    catches = 0
-    recalls = 0
-    ePresses = 0
+    lockedDir = nil -- ล็อกทิศใหม่จากกล้องตอนเริ่มเหวี่ยงครั้งแรก
+    catches, recalls, ePresses = 0, 0, 0
+    lastReel, lastSteer = -1, -99
     setStatus("▶ เริ่มทำงานแล้ว", true)
     task.spawn(loop, token)
 end
@@ -1255,11 +1140,23 @@ autoToggle = makeToggle(CastBox, "ออโต้ตกปลา (เปิด/�
     if on then startBot() else stopBot() end
 end)
 
+-- รายชื่อเหยื่อสำหรับสลับ
+local lureList = { "popper", "frog" }
+pcall(function()
+    if FC and FC.LureOrder and #FC.LureOrder > 0 then
+        lureList = {}
+        for _, v in ipairs(FC.LureOrder) do lureList[#lureList + 1] = v end
+    end
+end)
+local lureStart = 1
+for i, v in ipairs(lureList) do if v == LURE_NAME then lureStart = i end end
+makeCycle(CastBox, "เหยื่อที่ใช้ (ต้องตรงกับที่เลือกในเกม)", lureList, lureStart, function(v) LURE_NAME = v end)
+
 makeSlider(CastBox, "ดีเลย์ตวัดเบ็ด (วินาที)", 0, 1, 0.05, STRIKE_DELAY, " วิ", "StrikeDelay",
     { 0.1, 0.2, 0.3, 0.4, 0.5, 0.7 }, function(v) STRIKE_DELAY = v end)
 
-makeSlider(CastBox, "เวลาชาร์จตอนเหวี่ยงเบ็ด (วินาที)", 0.05, 1.5, 0.05, CAST_HOLD, " วิ", "CastHold",
-    { 0.3, 0.55, 0.8, 1.0, 1.3 }, function(v) CAST_HOLD = v end)
+makeSlider(CastBox, "พลังเหวี่ยงเบ็ด (0-1)", 0.1, 1, 0.05, CAST_HOLD, "", "CastPower",
+    { 0.3, 0.5, 0.7, 0.85, 1 }, function(v) CAST_HOLD = v end)
 
 makeToggle(CastBox, "กระตุกเหยื่อด้วย E", TWITCH_ON, "TwitchOn", function(on) TWITCH_ON = on end)
 
@@ -1275,14 +1172,29 @@ makeSlider(CastBox, "กด E ครบกี่ครั้งแล้วก�
 makeSlider(CastBox, "รอหลังกด Q (วินาที)", 0.2, 4, 0.1, RECALL_WAIT, " วิ", "RecallWait",
     { 0.5, 1.0, 1.5, 2.0, 3.0 }, function(v) RECALL_WAIT = v end)
 
+makeToggle(CastBox, "ถังเต็ม: ทิ้งปลาตัวใหม่อัตโนมัติ (ทุกราคา)", DROP_NEW, "DropNew", function(on) DROP_NEW = on end)
+
+makeToggle(CastBox, "ทิ้งปลาราคาต่ำกว่าที่ตั้งออกจากถัง", AUTO_CLEAN, "AutoClean", function(on) AUTO_CLEAN = on end)
+
+makeSlider(CastBox, "ราคาขั้นต่ำที่เก็บไว้", 0, 2000, 50, MIN_PRICE, " เงิน", "MinPrice",
+    { 50, 100, 200, 500, 1000 }, function(v) MIN_PRICE = v end)
+
 CastBox:CreateButton({
     Name = "ทดสอบกด Q (ดึงเบ็ดกลับ)",
     Callback = function()
         releaseAll()
         task.wait(0.1)
-        tapKey("Q", 0.08)
+        tapKey("Q")
         log("RECALL", "manual Q")
-        notify("กด Q แล้ว", "Success", 2)
+        notify("ส่งคำสั่ง Q แล้ว", "Success", 2)
+    end,
+})
+
+CastBox:CreateButton({
+    Name = "ล็อกทิศเหวี่ยงใหม่ (ตามกล้องตอนนี้)",
+    Callback = function()
+        lockedDir = nil
+        notify("จะล็อกทิศใหม่ตามกล้องในการเหวี่ยงครั้งถัดไป", "Success", 3)
     end,
 })
 
@@ -1292,8 +1204,8 @@ CastBox:CreateButton({
 
 local FightBox = FarmTab:AddRightGroupbox({ Name = "สู้ปลา", Icon = "shield" })
 
-makeToggle(FightBox, "สู้ปลาแบบปลอดภัย (เคารพ ReelNo)", RESPECT_REELNO, "SmartFight", function(on) RESPECT_REELNO = on end)
-makeToggle(FightBox, "ปล่อยม้วนเมื่อสายเป็นสีส้ม/แดง", LINE_GUARD, "LineGuard", function(on) LINE_GUARD = on end)
+makeToggle(FightBox, "ปล่อยม้วนเมื่อสายตึงเกิน (กันสายขาด)", RESPECT_REELNO, "SmartFight", function(on) RESPECT_REELNO = on end)
+makeToggle(FightBox, "ป้องกันสายเพิ่มเติม", LINE_GUARD, "LineGuard", function(on) LINE_GUARD = on end)
 
 makeSlider(FightBox, "ปล่อยม้วนนานสุด (วินาที)", 0.3, 4, 0.1, MAX_NOREEL, " วิ", "MaxNoReel",
     { 0.5, 1.0, 1.5, 2.5, 4.0 }, function(v) MAX_NOREEL = v end)
@@ -1420,7 +1332,6 @@ end
 
 fishSpotsBox = WalkTab:AddLeftGroupbox({ Name = "จุดตกปลา / แม่น้ำ", Icon = "map" })
 
--- หมายเหตุ: "Upstream" (Town.ZoneGates.ZoneGate_upstream) ไม่มีในเซิร์ฟเวอร์นี้
 local RIVER = {
     { Name = "แม่น้ำสายหลัก",      Label = "แม่น้ำสายหลัก",      Path = "Town.ZoneGates.ZoneGate_river",     Keyword = "zonegate_river" },
     { Name = "แม่น้ำตอนล่าง/คลอง", Label = "แม่น้ำตอนล่าง",      Path = "Town.BossSign_canal",               Keyword = "bossign_canal" },
@@ -1552,7 +1463,7 @@ Menu:CreateKeybind({
 local function shutdown()
     running = false
     token = token + 1
-    releaseAll()
+    pcall(releaseAll)
     cancelWalk(true)
     pcall(function() phaseConn:Disconnect() end)
 end
