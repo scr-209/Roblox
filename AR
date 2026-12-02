@@ -4,12 +4,12 @@ end
 
 --==================================================
 -- Support S : UI + Auto Fish bot (remote mode) + Walk to target
--- v3.0 : ตกปลาผ่าน remote ตรง ๆ ไม่คลิกหน้าจอ / ไม่ใช้ VirtualInputManager
--- แก้: ล็อกทิศตามที่ตัวละครหันตอนกดเปิดบอท + หันกลับทิศนั้นทุกครั้งหลังได้ปลา
+-- v3.3 : ตกปลาผ่าน remote ตรง ๆ ไม่คลิกหน้าจอ / ไม่ใช้ VirtualInputManager
+-- เพิ่ม: เมนูเลือกเหยื่อ (Dropdown) + อ่านสัญญาณ Cue จากเกมตอนสู้ปลา
 --==================================================
 
 local SCRIPT_NAME = "Support S"
-local SCRIPT_VERSION = "v3.1-facefix"
+local SCRIPT_VERSION = "v3.3-lurepick"
 local ROOT_FOLDER = "Support S"
 
 --==================================================
@@ -216,6 +216,7 @@ local INVERT_STEER = false
 local RESPECT_REELNO = true
 local LINE_GUARD = true
 local MAX_NOREEL = 1.5
+local USE_CUE = true         -- อ่านสัญญาณ LeanL/LeanR/ReelNo จากเกมตอนสู้ปลา
 local LURE_NAME = "popper"   -- เหยื่อที่ใช้ (ใช้เมื่อปิดออโต้เลือกเหยื่อ)
 local AUTO_LURE = true       -- ออโต้เลือกเหยื่อ
 local DROP_NEW = false       -- ถังเต็มแล้วทิ้งปลาใหม่อัตโนมัติ
@@ -401,6 +402,25 @@ local function tapKey(name)
     if name == "Q" then sendInput("cancel") end
 end
 
+-- ===== อ่านสัญญาณ Cue จากเกม (อ่านค่า Visible ของ UI ไม่ได้สแกนจอ) =====
+local function readCue()
+    local gui = lp:FindFirstChild("PlayerGui")
+    local ui = gui and gui:FindFirstChild("FishingUI")
+    local bottom = ui and ui:FindFirstChild("Bottom")
+    local c = bottom and bottom:FindFirstChild("Cue")
+    if not c then return false, 0 end
+
+    local rn = c:FindFirstChild("ReelNo")
+    local l = c:FindFirstChild("LeanL")
+    local r = c:FindFirstChild("LeanR")
+
+    local noReelCue = (rn and rn.Visible) and true or false
+    local lean = 0
+    if l and l.Visible then lean = -1 end
+    if r and r.Visible then lean = 1 end
+    return noReelCue, lean
+end
+
 local function ensureRod()
     local char = lp.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -447,6 +467,7 @@ local function faceLocked()
         end)
     end
 end
+
 local function remoteCast(angleIdx)
     if not R_Cast then return false end
     local f = lockedDir
@@ -520,8 +541,8 @@ local function returnHome(my, force)
     if not awayFromHome() then return end
 
     setStatus("↩ กลับไปจุดตกปลาเดิม", true)
-    local t0 = os.clock()
-    while (force or (running and my == token)) and os.clock() - t0 < 8 do
+    local tStart = os.clock()
+    while (force or (running and my == token)) and os.clock() - tStart < 8 do
         hum:MoveTo(homePos)
         task.wait(0.2)
         root = char:FindFirstChild("HumanoidRootPart")
@@ -690,10 +711,17 @@ local function loop(my)
                     setReelV(0)
                     setSteer(sd > 0 and 1 or (sd < 0 and -1 or 0))
                 else
-                    setReelV(noReel and 0 or holdPower)
+                    local cueNoReel, cueLean = false, 0
+                    if USE_CUE then cueNoReel, cueLean = readCue() end
+
+                    setReelV((noReel or cueNoReel) and 0 or holdPower)
                     local s = 0
                     if AUTO_STEER then
-                        s = ld > 0 and -1 or (ld < 0 and 1 or 0) -- เอียงสวนทางปลา
+                        if USE_CUE and cueLean ~= 0 then
+                            s = cueLean
+                        else
+                            s = ld > 0 and -1 or (ld < 0 and 1 or 0) -- เอียงสวนทางปลา
+                        end
                         if INVERT_STEER then s = -s end
                     end
                     setSteer(s)
@@ -1302,31 +1330,68 @@ autoToggle = makeToggle(CastBox, "ออโต้ตกปลา (เปิด/�
     if on then startBot() else stopBot() end
 end)
 
--- รายชื่อเหยื่อสำหรับสลับ
-local lureList = { "popper", "frog" }
-pcall(function()
-    if FC and FC.LureOrder and #FC.LureOrder > 0 then
-        lureList = {}
-        for _, v in ipairs(FC.LureOrder) do lureList[#lureList + 1] = v end
-    end
-end)
-local lureStart = 1
-for i, v in ipairs(lureList) do if v == LURE_NAME then lureStart = i end end
-makeToggle(CastBox, "ออโต้เลือกเหยื่อ", AUTO_LURE, "AutoLure", function(on) AUTO_LURE = on end)
-makeCycle(CastBox, "เหยื่อที่ใช้ (ใช้เมื่อปิดออโต้เลือกเหยื่อ)", lureList, lureStart, function(v) LURE_NAME = v end)
+-- ===== เมนูเลือกเหยื่อ =====
+local function lureLabel(k)
+    local d = FC and FC.Lures and FC.Lures[k]
+    local n = type(d) == "table" and (d.DisplayName or d.Name or d.Label)
+    if n and tostring(n) ~= k then return tostring(n) .. " (" .. k .. ")" end
+    return tostring(k)
+end
 
-CastBox:CreateButton({
-    Name = "เช็กเหยื่อที่ใช้อยู่ (ดู Console)",
-    Callback = function()
-        print("[LURE] ใช้อยู่:", currentLure(), "| เหยื่อที่เกมเลือก:", tostring(gameSelectedLure()))
-        for k, v in pairs(lp:GetAttributes()) do
-            if string.find(string.lower(tostring(k)), "lure", 1, true) then
-                print("[LURE] attribute", k, "=", v)
-            end
-        end
-        notify("เหยื่อที่ใช้: " .. tostring(currentLure()), "Success", 3)
-    end,
-})
+local AUTO_LABEL = "ออโต้ (ตามที่เกมเลือก)"
+local lureLabels, labelToKey = { AUTO_LABEL }, {}
+do
+    local seen = {}
+    local function add(k)
+        k = tostring(k)
+        if seen[k] then return end
+        seen[k] = true
+        local l = lureLabel(k)
+        lureLabels[#lureLabels + 1] = l
+        labelToKey[l] = k
+    end
+    for _, k in ipairs(lureOrder) do add(k) end
+    if FC and type(FC.Lures) == "table" then
+        local rest = {}
+        for k in pairs(FC.Lures) do rest[#rest + 1] = tostring(k) end
+        table.sort(rest)
+        for _, k in ipairs(rest) do add(k) end
+    end
+end
+
+local function pickLure(v)
+    if type(v) == "table" then v = v[1] end
+    v = tostring(v)
+    if v == AUTO_LABEL then
+        AUTO_LURE = true
+        notify("เหยื่อ: ออโต้", "Success", 2)
+        return
+    end
+    local k = labelToKey[v]
+    if k then
+        AUTO_LURE = false
+        LURE_NAME = k
+        notify("ใช้เหยื่อ: " .. v, "Success", 2)
+    end
+end
+
+local okDd = false
+for _, cur in ipairs({ { AUTO_LABEL }, AUTO_LABEL }) do
+    okDd = pcall(function()
+        CastBox:CreateDropdown({
+            Name = "เลือกเหยื่อ",
+            Options = lureLabels,
+            CurrentOption = cur,
+            MultipleOptions = false,
+            Flag = "LureChoice",
+            Callback = pickLure,
+        })
+    end)
+    if okDd then break end
+end
+if not okDd then
+    makeCycle(CastBox, "เลือกเหยื่อ", lureLabels, 1, pickLure)
+end
 
 makeSlider(CastBox, "ดีเลย์ตวัดเบ็ด (วินาที)", 0, 1, 0.05, STRIKE_DELAY, " วิ", "StrikeDelay",
     { 0.1, 0.2, 0.3, 0.4, 0.5, 0.7 }, function(v) STRIKE_DELAY = v end)
@@ -1356,17 +1421,6 @@ makeSlider(CastBox, "ราคาขั้นต่ำที่เก็บไ�
     { 50, 100, 200, 500, 1000 }, function(v) MIN_PRICE = v end)
 
 CastBox:CreateButton({
-    Name = "ทดสอบกด Q (ดึงเบ็ดกลับ)",
-    Callback = function()
-        releaseAll()
-        task.wait(0.1)
-        tapKey("Q")
-        log("RECALL", "manual Q")
-        notify("ส่งคำสั่ง Q แล้ว", "Success", 2)
-    end,
-})
-
-CastBox:CreateButton({
     Name = "ล็อกทิศเหวี่ยงใหม่ (ตามทิศที่ตัวละครหันอยู่)",
     Callback = function()
         if lockFromCharacter() then
@@ -1392,18 +1446,9 @@ makeSlider(FightBox, "ปล่อยม้วนนานสุด (วิน�
 
 makeToggle(FightBox, "โดนปลาดึงออกไป: กลับจุดเดิมเอง", RETURN_HOME, "ReturnHome", function(on) RETURN_HOME = on end)
 
-FightBox:CreateButton({
-    Name = "ทดสอบ: กลับจุดเดิมเดี๋ยวนี้",
-    Callback = function()
-        if not homePos then
-            return notify("ยังไม่มีจุดเดิม — เปิดออโต้ตกปลาที่จุดตกปลาก่อน (จะบันทึกให้เอง)", "Warning", 4)
-        end
-        task.spawn(returnHome, token, true)
-    end,
-})
-
 makeToggle(FightBox, "เอียงเบ็ดอัตโนมัติ (A/D)", AUTO_STEER, "AutoSteer", function(on) AUTO_STEER = on end)
 makeToggle(FightBox, "กลับทิศ A/D", INVERT_STEER, "InvertSteer", function(on) INVERT_STEER = on end)
+makeToggle(FightBox, "ใช้สัญญาณจากเกมตอนสู้ปลา (Cue)", USE_CUE, "UseCue", function(on) USE_CUE = on end)
 makeToggle(FightBox, "รัวคลิกเร็ว", FAST_TAP, "FastTap", function(on) FAST_TAP = on end)
 
 --==================================================
