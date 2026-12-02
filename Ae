@@ -5,11 +5,11 @@ end
 --==================================================
 -- Support S : UI + Auto Fish bot (remote mode) + Walk to target
 -- v3.0 : ตกปลาผ่าน remote ตรง ๆ ไม่คลิกหน้าจอ / ไม่ใช้ VirtualInputManager
--- แก้: ล็อกทิศเหวี่ยงตอนกดเปิดบอท (กันตัวละครหันกลับหลังหลังได้ปลา)
+-- แก้: ล็อกทิศตามที่ตัวละครหันตอนกดเปิดบอท + หันกลับทิศนั้นทุกครั้งหลังได้ปลา
 --==================================================
 
 local SCRIPT_NAME = "Support S"
-local SCRIPT_VERSION = "v3.0"
+local SCRIPT_VERSION = "v3.1-facefix"
 local ROOT_FOLDER = "Support S"
 
 --==================================================
@@ -216,7 +216,8 @@ local INVERT_STEER = false
 local RESPECT_REELNO = true
 local LINE_GUARD = true
 local MAX_NOREEL = 1.5
-local LURE_NAME = "popper"   -- เหยื่อที่ใช้ (เปลี่ยนได้ในเมนู)
+local LURE_NAME = "popper"   -- เหยื่อที่ใช้ (ใช้เมื่อปิดออโต้เลือกเหยื่อ)
+local AUTO_LURE = true       -- ออโต้เลือกเหยื่อ
 local DROP_NEW = false       -- ถังเต็มแล้วทิ้งปลาใหม่อัตโนมัติ
 local AUTO_CLEAN = false     -- ทิ้งปลาที่ราคาต่ำกว่า MIN_PRICE ออกจากถังอัตโนมัติ
 local MIN_PRICE = 200        -- ราคาขั้นต่ำ (ราคาฐานที่เกมแสดงในถัง ก่อนคูณโบนัส)
@@ -234,6 +235,35 @@ local R_Tick = Remotes and Remotes:FindFirstChild("Tick")
 
 local FC
 pcall(function() FC = require(RS:WaitForChild("Shared"):WaitForChild("FishingConfig")) end)
+
+-- ===== ออโต้เลือกเหยื่อ =====
+local lureOrder = { "popper", "frog" }
+pcall(function()
+    if FC and FC.LureOrder and #FC.LureOrder > 0 then
+        lureOrder = {}
+        for _, v in ipairs(FC.LureOrder) do lureOrder[#lureOrder + 1] = v end
+    end
+end)
+local autoLureIdx = 1
+for i, v in ipairs(lureOrder) do if v == LURE_NAME then autoLureIdx = i end end
+
+-- อ่านเหยื่อที่เลือกอยู่ในเกม (เดาจาก attribute ของผู้เล่นที่ชื่อมีคำว่า lure)
+local function gameSelectedLure()
+    local ok, attrs = pcall(function() return lp:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" then return nil end
+    for k, v in pairs(attrs) do
+        if type(v) == "string" and string.find(string.lower(tostring(k)), "lure", 1, true)
+            and FC and FC.Lures and FC.Lures[v] then
+            return v
+        end
+    end
+    return nil
+end
+
+local function currentLure()
+    if not AUTO_LURE then return LURE_NAME end
+    return gameSelectedLure() or lureOrder[autoLureIdx] or LURE_NAME
+end
 
 local function phase() return tostring(lp:GetAttribute("FishPhase")) end
 local ACTIVE_PHASES = { idle = true, strike = true, fight = true, landing = true }
@@ -390,6 +420,33 @@ end
 
 local ANGLES = { 0, 25, -25, 50, -50, 90, -90, 140 }
 local lockedDir = nil -- ทิศเหวี่ยงที่ล็อกไว้ตอนกดเปิดบอท (ไม่ตามกล้องอีก)
+local homeDir = nil   -- ทิศที่หันอยู่ตอนบันทึกจุดเดิม
+
+-- ล็อกทิศจากทิศที่ตัวละครหันอยู่ตอนนี้ (หันหน้าไปทางน้ำก่อนกดเปิด)
+local function lockFromCharacter()
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local lv = root.CFrame.LookVector
+    local f = Vector3.new(lv.X, 0, lv.Z)
+    if f.Magnitude < 0.01 then return false end
+    lockedDir = f.Unit
+    return true
+end
+
+-- หันตัวละครกลับไปทางทิศที่ล็อกไว้ (ถ้าเกมหมุนตัวละครไปทางอื่นหลังได้ปลา)
+local function faceLocked()
+    local want = lockedDir or homeDir
+    if not want then return end
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local lv = root.CFrame.LookVector
+    local flat = Vector3.new(lv.X, 0, lv.Z)
+    if flat.Magnitude < 0.01 or flat.Unit:Dot(want) < 0.98 then
+        pcall(function()
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + want)
+        end)
+    end
+end
 local function remoteCast(angleIdx)
     if not R_Cast then return false end
     local f = lockedDir
@@ -408,7 +465,7 @@ local function remoteCast(angleIdx)
         pcall(function() root.CFrame = CFrame.lookAt(root.Position, root.Position + dir) end)
     end
     local power = math.clamp(CAST_HOLD, 0, 1)
-    return pcall(R_Cast.FireServer, R_Cast, power, dir, LURE_NAME, nil, false)
+    return pcall(R_Cast.FireServer, R_Cast, power, dir, currentLure(), nil, false)
 end
 
 -- ===== ลูปหลัก =====
@@ -417,13 +474,92 @@ local token = 0
 local catches = 0
 local ePresses = 0
 local recalls = 0
+local lastJerkSent = 0
 local autoToggle = nil
+
+-- ===== กลับจุดเดิมเมื่อโดนปลาดึงออกไป / ตกน้ำ =====
+local RETURN_HOME = true
+local homePos = nil -- จุดที่ยืนตอนกดเปิดบอท
+
+local function flatTo(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function saveHome()
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum then return false end
+    if hum:GetState() == Enum.HumanoidStateType.Swimming then return false end
+    homePos = root.Position
+    local lv = root.CFrame.LookVector
+    local f = Vector3.new(lv.X, 0, lv.Z)
+    if f.Magnitude > 0.01 then
+        homeDir = f.Unit
+        lockedDir = homeDir -- ใช้ทิศนี้เหวี่ยงเบ็ดด้วย
+    end
+    return true
+end
+
+local function awayFromHome()
+    if not homePos then return false end
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return false end
+    return hum:GetState() == Enum.HumanoidStateType.Swimming or flatTo(root.Position, homePos) >= 6
+end
+
+local function returnHome(my, force)
+    if not homePos then return end
+    if not force and not RETURN_HOME then return end
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return end
+    if not awayFromHome() then return end
+
+    setStatus("↩ กลับไปจุดตกปลาเดิม", true)
+    local t0 = os.clock()
+    while (force or (running and my == token)) and os.clock() - t0 < 8 do
+        hum:MoveTo(homePos)
+        task.wait(0.2)
+        root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        if flatTo(root.Position, homePos) < 4 then break end
+    end
+
+    -- เดินต่อจนถึงจุดจริง ๆ (ลูปบนหยุดที่ 4 สตัด) ก่อนค่อยหยุดและหันหน้า
+    local t1 = os.clock()
+    while os.clock() - t1 < 2 do
+        root = char:FindFirstChild("HumanoidRootPart")
+        if not root or flatTo(root.Position, homePos) < 1.5 then break end
+        hum:MoveTo(homePos)
+        task.wait(0.1)
+    end
+
+    -- เดินกลับไม่ถึง (เช่นติดขอบท่าเรือ) -> วาปกลับ
+    root = char:FindFirstChild("HumanoidRootPart")
+    if root and flatTo(root.Position, homePos) >= 6 then
+        pcall(function() root.CFrame = CFrame.new(homePos + Vector3.new(0, 2, 0)) end)
+        task.wait(0.3)
+    end
+
+    -- สั่งหยุดเดิน ไม่ให้ตัวละครหมุนตามทิศเดินอีก แล้วค่อยหันไปทางน้ำ
+    root = char:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function() hum:MoveTo(root.Position) end)
+        task.wait(0.2)
+        faceLocked()
+    end
+end
 
 local function loop(my)
     local lastPhase = phase()
     local phaseSince = os.clock()
     local waitSince = os.clock()
     local lastTwitch, lastHaul, lastPull, lastStrike = 0, 0, 0, 0
+    local lastAwayCancel = 0
     local castFails, angleIdx = 0, 1
     local afterCatch = false
     local noReel, noReelSince, forceHoldUntil = false, 0, 0
@@ -454,14 +590,27 @@ local function loop(my)
             phaseSince = now
         end
 
+        if RETURN_HOME and homePos and isWaitPhase(ph) and now - lastAwayCancel > 3 and awayFromHome() then
+            lastAwayCancel = now
+            setStatus("⚠ หลุดจากจุดเดิม ดึงเบ็ดกลับแล้วเดินกลับ", true)
+            sendInput("cancel")
+            task.wait(0.6)
+            continue
+        end
+
         if ph == "idle" then
             releaseAll()
+            if not afterCatch then
+                returnHome(my)
+                faceLocked()
+            end
             if afterCatch then
                 afterCatch = false
                 task.wait(CATCH_WAIT)
+                faceLocked()
                 phaseSince = os.clock()
             elseif now - phaseSince >= CAST_DELAY then
-                setStatus("🎣 กำลังเหวี่ยงเบ็ด")
+                setStatus("🎣 กำลังเหวี่ยงเบ็ด (เหยื่อ: " .. tostring(currentLure()) .. ")")
                 ensureRod()
                 ePresses = 0
                 remoteCast(angleIdx)
@@ -475,6 +624,10 @@ local function loop(my)
                 if phase() == "idle" then
                     castFails = castFails + 1
                     angleIdx = angleIdx + 1 -- ลองหันทิศอื่นรอบหน้า
+                    if AUTO_LURE and not gameSelectedLure() and #lureOrder > 1 then
+                        autoLureIdx = autoLureIdx % #lureOrder + 1 -- ลองเหยื่อตัวถัดไป
+                        log("LURE", "try", lureOrder[autoLureIdx])
+                    end
                     setStatus("⚠ เหวี่ยงไม่ติด (" .. castFails .. ") ลองทิศอื่น — ยืนใกล้น้ำและมีเหยื่อไหม?", true)
                     task.wait(castFails >= 4 and 3 or 1)
                     phaseSince = os.clock()
@@ -489,7 +642,8 @@ local function loop(my)
             setStatus("⚡ ตวัดเบ็ด")
             local base = (strikeAt > 0 and now - strikeAt < 3) and strikeAt or phaseSince
             local delay = STRIKE_DELAY
-            local w = FC and FC.Lures and FC.Lures[LURE_NAME] and FC.Lures[LURE_NAME].HookWindow
+            local ln = currentLure()
+            local w = FC and FC.Lures and FC.Lures[ln] and FC.Lures[ln].HookWindow
             if w then delay = math.clamp(delay, w[1] + 0.03, math.max(w[1] + 0.03, w[2] - 0.08)) end
             if now - base >= delay and now - lastStrike >= 0.35 then
                 lastStrike = now
@@ -584,10 +738,14 @@ local function loop(my)
                     lastTwitch = os.clock()
                     waitSince = os.clock()
                     phaseSince = os.clock()
-                elseif now - lastTwitch >= TWITCH_PERIOD then
+                elseif now - lastTwitch >= math.max(TWITCH_PERIOD, 0.5) then
                     lastTwitch = now
-                    sendInput("jerk")
-                    ePresses = ePresses + 1
+                    -- กันส่ง jerk ถี่เกิน (ใช้ตัวจับเวลากลาง แม้มีหลายลูปทำงานซ้อนกัน)
+                    if now - lastJerkSent >= 0.5 then
+                        lastJerkSent = now
+                        sendInput("jerk")
+                        ePresses = ePresses + 1
+                    end
                 end
             end
         else
@@ -613,7 +771,11 @@ local function startBot()
     end
     running = true
     token = token + 1
-    lockedDir = nil -- ล็อกทิศใหม่จากกล้องตอนเริ่มเหวี่ยงครั้งแรก
+    lockedDir = nil
+    lockFromCharacter() -- ล็อกทิศตามที่ตัวละครหันอยู่ตอนกดเปิด (ถ้าไม่ได้ จะใช้ทิศกล้องแทน)
+    if not saveHome() and not homePos then
+        notify("บันทึกจุดยืนไม่ได้ (อยู่ในน้ำ?) — ขึ้นมาบนบกแล้วเปิดใหม่", "Warning", 4)
+    end
     catches, recalls, ePresses = 0, 0, 0
     lastReel, lastSteer = -1, -99
     setStatus("▶ เริ่มทำงานแล้ว", true)
@@ -1150,7 +1312,21 @@ pcall(function()
 end)
 local lureStart = 1
 for i, v in ipairs(lureList) do if v == LURE_NAME then lureStart = i end end
-makeCycle(CastBox, "เหยื่อที่ใช้ (ต้องตรงกับที่เลือกในเกม)", lureList, lureStart, function(v) LURE_NAME = v end)
+makeToggle(CastBox, "ออโต้เลือกเหยื่อ", AUTO_LURE, "AutoLure", function(on) AUTO_LURE = on end)
+makeCycle(CastBox, "เหยื่อที่ใช้ (ใช้เมื่อปิดออโต้เลือกเหยื่อ)", lureList, lureStart, function(v) LURE_NAME = v end)
+
+CastBox:CreateButton({
+    Name = "เช็กเหยื่อที่ใช้อยู่ (ดู Console)",
+    Callback = function()
+        print("[LURE] ใช้อยู่:", currentLure(), "| เหยื่อที่เกมเลือก:", tostring(gameSelectedLure()))
+        for k, v in pairs(lp:GetAttributes()) do
+            if string.find(string.lower(tostring(k)), "lure", 1, true) then
+                print("[LURE] attribute", k, "=", v)
+            end
+        end
+        notify("เหยื่อที่ใช้: " .. tostring(currentLure()), "Success", 3)
+    end,
+})
 
 makeSlider(CastBox, "ดีเลย์ตวัดเบ็ด (วินาที)", 0, 1, 0.05, STRIKE_DELAY, " วิ", "StrikeDelay",
     { 0.1, 0.2, 0.3, 0.4, 0.5, 0.7 }, function(v) STRIKE_DELAY = v end)
@@ -1191,10 +1367,14 @@ CastBox:CreateButton({
 })
 
 CastBox:CreateButton({
-    Name = "ล็อกทิศเหวี่ยงใหม่ (ตามกล้องตอนนี้)",
+    Name = "ล็อกทิศเหวี่ยงใหม่ (ตามทิศที่ตัวละครหันอยู่)",
     Callback = function()
-        lockedDir = nil
-        notify("จะล็อกทิศใหม่ตามกล้องในการเหวี่ยงครั้งถัดไป", "Success", 3)
+        if lockFromCharacter() then
+            notify("ล็อกทิศใหม่แล้ว (ตามทิศที่ตัวละครหันอยู่)", "Success", 3)
+        else
+            lockedDir = nil
+            notify("อ่านทิศตัวละครไม่ได้ จะใช้ทิศกล้องแทน", "Warning", 3)
+        end
     end,
 })
 
@@ -1209,6 +1389,18 @@ makeToggle(FightBox, "ป้องกันสายเพิ่มเติม"
 
 makeSlider(FightBox, "ปล่อยม้วนนานสุด (วินาที)", 0.3, 4, 0.1, MAX_NOREEL, " วิ", "MaxNoReel",
     { 0.5, 1.0, 1.5, 2.5, 4.0 }, function(v) MAX_NOREEL = v end)
+
+makeToggle(FightBox, "โดนปลาดึงออกไป: กลับจุดเดิมเอง", RETURN_HOME, "ReturnHome", function(on) RETURN_HOME = on end)
+
+FightBox:CreateButton({
+    Name = "ทดสอบ: กลับจุดเดิมเดี๋ยวนี้",
+    Callback = function()
+        if not homePos then
+            return notify("ยังไม่มีจุดเดิม — เปิดออโต้ตกปลาที่จุดตกปลาก่อน (จะบันทึกให้เอง)", "Warning", 4)
+        end
+        task.spawn(returnHome, token, true)
+    end,
+})
 
 makeToggle(FightBox, "เอียงเบ็ดอัตโนมัติ (A/D)", AUTO_STEER, "AutoSteer", function(on) AUTO_STEER = on end)
 makeToggle(FightBox, "กลับทิศ A/D", INVERT_STEER, "InvertSteer", function(on) INVERT_STEER = on end)
